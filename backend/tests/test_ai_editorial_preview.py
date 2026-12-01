@@ -4,15 +4,15 @@ import httpx
 import pytest
 
 from app.services.ai_editorial_preview import (
-    MODEL, MAX_SOURCE_CHARS, MAX_OUTPUT_TOKENS, PreviewError, request_preview,
+    MODEL, MAX_SOURCE_CHARS, MAX_OUTPUT_TOKENS, PreviewError, request_preview, source_passages,
 )
 
 SOURCE = "The director said the library will extend its opening hours to 9 p.m."
 
-def angle(evidence=SOURCE):
+def angle(first=1, last=1):
     return {
         "title": "Library plans longer hours", "rationale": "The change affects visitors.",
-        "evidence": evidence, "review_notes": ["Confirm schedule before publication."],
+        "evidence_start_id": first, "evidence_end_id": last, "review_notes": ["Confirm schedule before publication."],
         "balanced": {"headline": "Director announces longer library hours", "hook": "A change to the schedule."},
         "news_desk": {"headline": "Library plans to stay open until 9 p.m.", "hook": "The director announces the plan."},
         "explainer": {"headline": "What the longer library hours mean", "hook": "Visitors could have more time."},
@@ -33,7 +33,7 @@ def test_preview_request_and_exact_quote():
         body = json.loads(request.content)
         assert str(request.url) == "https://api.openai.com/v1/responses"
         assert request.headers["Authorization"] == "Bearer fake-key"
-        assert body["input"] == SOURCE
+        assert json.loads(body["input"]) == [{"id": 1, "text": SOURCE}]
         assert body["model"] == MODEL
         assert body["store"] is False
         assert body["max_output_tokens"] == MAX_OUTPUT_TOKENS
@@ -59,8 +59,11 @@ def test_invalid_input_never_calls_provider(source, key):
             request_preview(source, key, client=client)
 
 @pytest.mark.parametrize("source,body", [
-    (SOURCE, completed([angle("fabricated quotation")])),
-    (SOURCE + " " + SOURCE, completed([angle()])),
+    (SOURCE, completed([angle(999, 999)])),
+    (SOURCE, completed([angle(0, 1)])),
+    (SOURCE, completed([angle(2, 1)])),
+    (SOURCE, completed([angle("1", 1)])),
+    ("One. Two. Three. Four. Five.", completed([angle(1, 5)])),
     (SOURCE, completed([angle(), angle()])),
     (SOURCE, completed([angle()] * 4)),
     (SOURCE, {"status": "incomplete"}),
@@ -87,3 +90,39 @@ def test_provider_failure_no_retry_or_secret_leak():
 def test_empty_angles_allowed():
     with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=completed([])))) as client:
         assert request_preview(SOURCE, "fake-key", client=client)["angles"] == []
+
+
+def test_repeated_text_is_disambiguated_by_passage_id():
+    source = "The library opens late.\nThe library opens late."
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=completed([angle(2, 2)])))) as client:
+        item = request_preview(source, "fake-key", client=client)["angles"][0]
+    assert item["source_start_char"] == source.rindex("The library")
+    assert item["evidence"] == "The library opens late."
+
+
+def test_range_preserves_exact_original_spacing_and_unicode():
+    source = "  The director said 9 p.m. on weekdays.\n\n  Students said “thank you”.  "
+    passages = source_passages(source)
+    assert [p["text"] for p in passages] == [
+        "The director said 9 p.m. on weekdays.",
+        "Students said “thank you”.",
+    ]
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=completed([angle(1, 2)])))) as client:
+        item = request_preview(source, "fake-key", client=client)["angles"][0]
+    assert item["evidence"] == source.strip()
+    assert source[item["source_start_char"]:item["source_end_char"]] == source.strip()
+
+
+def test_long_passages_preserve_every_non_whitespace_character():
+    source = "x" * 701 + "  " + "word " * 350
+    passages = source_passages(source)
+    assert all(0 < len(p["text"]) <= 650 for p in passages)
+    assert "".join("".join(p["text"].split()) for p in passages) == "".join(source.split())
+    assert all(source[p["start"]:p["end"]] == p["text"] for p in passages)
+
+
+def test_model_cannot_supply_its_own_evidence_text():
+    item = {**angle(), "evidence": "invented evidence"}
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=completed([item])))) as client:
+        with pytest.raises(PreviewError):
+            request_preview(SOURCE, "fake-key", client=client)
