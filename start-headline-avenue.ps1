@@ -34,7 +34,7 @@ $staleProcesses = @(
             $_.ProcessId -gt 0 -and
             $_.Name -match '^python(?:\.exe)?$' -and
             $_.CommandLine -match $escapedRoot -and
-            $_.CommandLine -match '(uvicorn\s+app\.main:app|http\.server\s+5500|app\.ingestion_worker)'
+            $_.CommandLine -match '(uvicorn\s+app\.main:app|http\.server\s+5500|local_frontend\.py|app\.ingestion_worker)'
         }
 )
 
@@ -68,7 +68,7 @@ if ($occupiedPorts.Count -gt 0) {
 $frontendCommand = @"
 Set-Location '$Root'
 Write-Host 'HEADLINE AVENUE - FRONTEND' -ForegroundColor Cyan
-& '$Python' -m http.server 5500
+& '$Python' '$Root\local_frontend.py'
 "@
 
 $backendCommand = @"
